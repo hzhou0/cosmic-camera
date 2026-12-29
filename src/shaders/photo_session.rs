@@ -230,8 +230,7 @@ impl PhotoSession {
 
     pub(super) fn prepare(&self, pipeline: &mut GpuConvertPipeline) -> Result<(), String> {
         let limits = pipeline.device.limits();
-        if !pipeline.r16_input_storage_capable
-            || self.width > limits.max_texture_dimension_2d
+        if self.width > limits.max_texture_dimension_2d
             || self.height > limits.max_texture_dimension_2d
             || self.staging_size > limits.max_buffer_size
             || self.packed_size > u64::from(limits.max_storage_buffer_binding_size)

@@ -19,12 +19,16 @@ struct DebayerParams {
 @group(0) @binding(0) var tex_bayer: texture_2d<f32>;
 @group(0) @binding(1) var output: texture_storage_2d<r32float,write>;
 @group(0) @binding(2) var<uniform> params:DebayerParams;
+
+fn load_bayer(position: vec2<u32>) -> f32 {
+    return textureLoad(tex_bayer, position, 0).r;
+}
 // Get a normalized sensor sample with CFA-parity-preserving edge reflection.
 fn sample_bayer(x: i32, y: i32) -> f32 {
     // Mirror the one-pixel neighborhood at edges to preserve CFA parity.
     let cx = reflect_bayer_coordinate(x, params.width);
     let cy = reflect_bayer_coordinate(y, params.height);
-    var code = textureLoad(tex_bayer, vec2(u32(cx), u32(cy)), 0).r;
+    var code = load_bayer(vec2(u32(cx), u32(cy)));
     // Normalize the negotiated sensor precision after upload to R16Unorm.
     code *= bitcast<f32>(params._pad0);
     let site = get_pixel_type(u32(cx),u32(cy),params.pattern);

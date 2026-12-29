@@ -71,6 +71,7 @@ mod tests {
             zoom: Default::default(),
             frame_sender: tx,
             still_capture: still.clone(),
+            raw_stills: true,
             recording_sender: Arc::new(Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
         };

@@ -59,13 +59,64 @@ pub(super) fn prepare(
     size: Option<(u32, u32)>,
 ) -> Result<libcamera::camera::CameraConfiguration, String> {
     use libcamera::stream::StreamRole;
-    let roles = if dual {
-        vec![StreamRole::ViewFinder, StreamRole::Raw]
+    let (config, status) = if dual {
+        generate(cam, &[StreamRole::ViewFinder, StreamRole::Raw], size)?
     } else {
-        vec![StreamRole::ViewFinder]
+        generate(cam, &[StreamRole::ViewFinder], size)?
     };
+    let raw = config
+        .get(1)
+        .is_some_and(|c| super::is_bayer_format(c.get_pixel_format()));
+    if !layout_usable(status.is_invalid(), config.len(), raw, dual) {
+        return Err(format!(
+            "Unsupported stream layout ({status:?}): {}",
+            config.to_string_repr()
+        ));
+    }
+    Ok(config)
+}
+
+/// Prepare a viewfinder with stills that the camera's image processor finishes.
+/// They have to be larger than the viewfinder to be worth a stream.
+pub(super) fn prepare_finished_stills(
+    cam: &libcamera::camera::Camera<'_>,
+    size: (u32, u32),
+) -> Result<libcamera::camera::CameraConfiguration, String> {
+    use libcamera::stream::StreamRole;
+    let roles = [StreamRole::ViewFinder, StreamRole::StillCapture];
+    let (config, status) = generate(cam, &roles, Some(size))?;
+    let area = |index| {
+        config.get(index).map_or(0, |c| {
+            let size = c.get_size();
+            u64::from(size.width) * u64::from(size.height)
+        })
+    };
+    let finished = config.get(1).is_some_and(|c| {
+        super::native::pixel_formats::map_pixel_format(c.get_pixel_format())
+            .is_some_and(|f| f.is_yuv())
+    });
+    if status.is_invalid() || config.len() != 2 || !finished || area(1) <= area(0) {
+        return Err(format!(
+            "No finished stills ({status:?}): {}",
+            config.to_string_repr()
+        ));
+    }
+    Ok(config)
+}
+
+fn generate(
+    cam: &libcamera::camera::Camera<'_>,
+    roles: &[libcamera::stream::StreamRole],
+    size: Option<(u32, u32)>,
+) -> Result<
+    (
+        libcamera::camera::CameraConfiguration,
+        libcamera::camera::CameraConfigurationStatus,
+    ),
+    String,
+> {
     let mut config = cam
-        .generate_configuration(&roles)
+        .generate_configuration(roles)
         .ok_or_else(|| "Failed to generate camera configuration".to_string())?;
     config.set_orientation(native_orientation(
         cam.properties()
@@ -79,16 +130,7 @@ pub(super) fn prepare(
         vf.set_size(libcamera::geometry::Size::new(width, height));
     }
     let status = config.validate();
-    let raw = config
-        .get(1)
-        .is_some_and(|c| super::is_bayer_format(c.get_pixel_format()));
-    if !layout_usable(status.is_invalid(), config.len(), raw, dual) {
-        return Err(format!(
-            "Unsupported stream layout ({status:?}): {}",
-            config.to_string_repr()
-        ));
-    }
-    Ok(config)
+    Ok((config, status))
 }
 
 #[cfg(test)]

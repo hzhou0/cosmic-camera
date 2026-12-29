@@ -1018,6 +1018,10 @@ impl cosmic::Application for AppModel {
         // Restart counter forces subscription to restart (e.g., after HDR+ processing)
         let restart_counter = self.camera_stream_restart_counter;
 
+        // Other photos can come finished from the camera's image processor
+        let raw_stills = self.config.burst_mode_setting != crate::config::BurstModeSetting::Off
+            || self.config.photo_output_format == crate::config::PhotoOutputFormat::Dng;
+
         // Get the shared recording sender Arc so the capture thread can forward
         // frames directly to the appsrc recording pipeline (libcamera only).
         let recording_sender = self.recording_bridge.as_ref().map(|s| s.recording_sender());
@@ -1038,6 +1042,7 @@ impl cosmic::Application for AppModel {
                     // NOTE: is_recording is NOT included here!
                     // This allows preview to continue during recording
                     cameras_initialized,
+                    raw_stills,
                     restart_counter, // Forces restart (HDR+ processing, mode switch with role change)
                 ),
                 cosmic::iced::stream::channel(100, async move |mut output| {
@@ -1163,6 +1168,7 @@ impl cosmic::Application for AppModel {
                                     crate::backends::camera::libcamera::PipelineSharedState {
                                         frame_sender: sender,
                                         still_capture: Arc::clone(&still_capture),
+                                        raw_stills,
                                         recording_sender: rec_sender,
                                         zoom: Arc::clone(&zoom_control),
 

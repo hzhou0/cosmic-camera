@@ -953,6 +953,7 @@ mod tests {
                 zoom: Default::default(),
                 frame_sender,
                 still_capture: Default::default(),
+                raw_stills: true,
                 recording_sender: Arc::new(Mutex::new(None)),
                 cancel_flag: Arc::new(AtomicBool::new(false)),
             },

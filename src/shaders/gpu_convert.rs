@@ -37,6 +37,36 @@ fn r16_input_usage(storage_capable: bool, format: wgpu::TextureFormat) -> wgpu::
     }
 }
 
+/// Texture format of the 16-bit sensor codes.
+///
+/// Without 16-bit norm support, which wgpu never reports for OpenGL ES, the
+/// shaders read integers and scale them, see [`bayer_shader`].
+fn bayer_input_format(norm16: bool) -> wgpu::TextureFormat {
+    if norm16 {
+        wgpu::TextureFormat::R16Unorm
+    } else {
+        wgpu::TextureFormat::R16Uint
+    }
+}
+
+/// Adapt a shader that uses `load_bayer()` to [`bayer_input_format`].
+fn bayer_shader(source: &str, norm16: bool) -> std::borrow::Cow<'_, str> {
+    if norm16 {
+        return source.into();
+    }
+
+    source
+        .replace(
+            "var tex_bayer: texture_2d<f32>;",
+            "var tex_bayer: texture_2d<u32>;",
+        )
+        .replace(
+            "return textureLoad(tex_bayer, position, 0).r;",
+            "return f32(textureLoad(tex_bayer, position, 0).r) / 65535.0;",
+        )
+        .into()
+}
+
 fn bayer_workgroups(width: u32, height: u32, fused_bilinear: bool) -> [u32; 2] {
     let [x, y] = if fused_bilinear {
         PHOTO_WORKGROUP_SIZE
@@ -1062,6 +1092,7 @@ struct UnpackParams {
 #[derive(Clone, Copy)]
 enum BindingSpec {
     Texture,
+    BayerTexture,
     StorageTexture,
     FloatStorageTexture,
     ScalarFloatStorageTexture,
@@ -1071,13 +1102,22 @@ enum BindingSpec {
 }
 
 impl BindingSpec {
-    fn to_layout_entry(self, binding: u32) -> wgpu::BindGroupLayoutEntry {
+    fn to_layout_entry(self, binding: u32, norm16: bool) -> wgpu::BindGroupLayoutEntry {
         wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: match self {
                 BindingSpec::Texture => wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                BindingSpec::BayerTexture => wgpu::BindingType::Texture {
+                    sample_type: if norm16 {
+                        wgpu::TextureSampleType::Float { filterable: false }
+                    } else {
+                        wgpu::TextureSampleType::Uint
+                    },
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
@@ -1380,7 +1420,7 @@ impl GpuConvertPipeline {
 
     // Bind group layout: tex_bayer + params + sums (AWB accumulate)
     const BIND_LAYOUT_AWB: [(u32, BindingSpec); 3] = [
-        (0, BindingSpec::Texture),       // tex_bayer
+        (0, BindingSpec::BayerTexture),  // tex_bayer
         (1, BindingSpec::Uniform),       // AwbParams (reuses uniform_buffer)
         (2, BindingSpec::StorageBuffer), // AwbSums (read_write for atomics)
     ];
@@ -1438,13 +1478,11 @@ impl GpuConvertPipeline {
     pub fn warmup_pipelines(&mut self) {
         let start = std::time::Instant::now();
         self.ensure_yuv_pipeline();
-        if self.r16_input_storage_capable {
-            self.ensure_bayer_pipelines();
-            self.ensure_photo_bilinear_pipeline();
-            self.ensure_awb_pipeline();
-            self.ensure_awb_finalize_pipeline();
-            self.ensure_unpack_pipeline();
-        }
+        self.ensure_bayer_pipelines();
+        self.ensure_photo_bilinear_pipeline();
+        self.ensure_awb_pipeline();
+        self.ensure_awb_finalize_pipeline();
+        self.ensure_unpack_pipeline();
         info!(
             elapsed_ms = format!("{:.1}", start.elapsed().as_millis()),
             "GPU convert pipelines warmed up"
@@ -1554,7 +1592,7 @@ impl GpuConvertPipeline {
             pass.dispatch_workgroups(workgroups_x, height, 1);
         }
 
-        // Copy unpacked buffer to R16Unorm texture
+        // Copy unpacked buffer to the 16-bit input texture
         let bytes_per_row = output_stride_u32 * 4;
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
@@ -1594,12 +1632,15 @@ impl GpuConvertPipeline {
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(&format!("{}_shader", name)),
-                source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+                source: wgpu::ShaderSource::Wgsl(bayer_shader(
+                    shader_source,
+                    self.r16_input_storage_capable,
+                )),
             });
 
         let entries: Vec<wgpu::BindGroupLayoutEntry> = layout_spec
             .iter()
-            .map(|(binding, spec)| spec.to_layout_entry(*binding))
+            .map(|(binding, spec)| spec.to_layout_entry(*binding, self.r16_input_storage_capable))
             .collect();
 
         let bind_group_layout =
@@ -1683,7 +1724,7 @@ impl GpuConvertPipeline {
             PixelFormat::BayerRGGB
             | PixelFormat::BayerBGGR
             | PixelFormat::BayerGRBG
-            | PixelFormat::BayerGBRG => (wgpu::TextureFormat::R16Unorm, width),
+            | PixelFormat::BayerGBRG => (bayer_input_format(self.r16_input_storage_capable), width),
             _ => (wgpu::TextureFormat::R8Unorm, width),
         };
 
@@ -2022,7 +2063,7 @@ impl GpuConvertPipeline {
                 &super::compose_debayer(include_str!("bayer_normalize.wgsl")),
                 "bayer_normalize",
                 &[
-                    (0, BindingSpec::Texture),
+                    (0, BindingSpec::BayerTexture),
                     (1, BindingSpec::ScalarFloatStorageTexture),
                     (2, BindingSpec::Uniform),
                 ],
@@ -2371,7 +2412,7 @@ impl GpuConvertPipeline {
                 &super::compose_bayer_texture(include_str!("debayer_texture.wgsl")),
                 "debayer",
                 &[
-                    (0, BindingSpec::Texture),
+                    (0, BindingSpec::BayerTexture),
                     (1, BindingSpec::FloatStorageTexture),
                     (2, BindingSpec::Uniform),
                     (3, BindingSpec::ReadOnlyStorageBuffer),
@@ -2402,7 +2443,7 @@ impl GpuConvertPipeline {
                 &super::compose_bayer_texture(include_str!("debayer_photo.wgsl")),
                 "photo_bilinear",
                 &[
-                    (0, BindingSpec::Texture),
+                    (0, BindingSpec::BayerTexture),
                     (1, BindingSpec::StorageTexture),
                     (2, BindingSpec::Uniform),
                     (3, BindingSpec::ReadOnlyStorageBuffer),
@@ -2573,13 +2614,6 @@ impl GpuConvertPipeline {
         pace_photo: bool,
         intent: BayerRenderingIntent,
     ) -> Result<&wgpu::Texture, BayerError> {
-        if !self
-            .device
-            .features()
-            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
-        {
-            return Err("GPU Bayer requires TEXTURE_FORMAT_16BIT_NORM".into());
-        }
         if !input.format.is_bayer() {
             return Err("Bayer conversion requires a Bayer source".into());
         }

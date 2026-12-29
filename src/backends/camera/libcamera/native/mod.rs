@@ -49,6 +49,8 @@ pub(crate) struct PipelineSharedState {
     pub(crate) zoom: Arc<crate::backends::camera::zoom::ZoomControl>,
     pub(crate) frame_sender: FrameSender,
     pub(crate) still_capture: Arc<StillCapture>,
+    /// Stills have to be raw, for DNG files and burst mode
+    pub(crate) raw_stills: bool,
     pub(crate) recording_sender: Arc<Mutex<Option<tokio::sync::mpsc::Sender<RecordingFrame>>>>,
     /// Cancel flag from the subscription — allows the capture thread to abort
     /// before creating a CameraManager if a newer mode switch superseded this one.
@@ -116,6 +118,7 @@ impl NativeLibcameraPipeline {
             preview_width: preview_format.width,
             preview_height: preview_format.height,
             limit_preview,
+            raw_stills: shared.raw_stills,
             stop_flag: Arc::clone(&stop_flag),
             still_capture: Arc::clone(&shared.still_capture),
             preview_frame_count: Arc::clone(&preview_frame_count),

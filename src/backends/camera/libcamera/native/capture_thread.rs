@@ -33,6 +33,7 @@ pub(crate) struct CaptureThreadParams {
     pub(crate) preview_width: u32,
     pub(crate) preview_height: u32,
     pub(crate) limit_preview: bool,
+    pub(crate) raw_stills: bool,
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) still_capture: Arc<StillCapture>,
     pub(crate) preview_frame_count: Arc<AtomicU64>,
@@ -748,12 +749,16 @@ fn capture_thread_setup_and_run(
         None
     };
 
-    let (alloc, requests) = allocate_and_create_requests(
+    // Finished stills cost the image processor time, so they are only taken on
+    // request.
+    let on_demand = is_multistream && formats.raw_pixel_format.is_some_and(|f| !f.is_bayer());
+    let (alloc, requests, still_request) = allocate_and_create_requests(
         &cam,
         &mut active_cam,
         &stream_vf,
         &stream_raw,
         is_multistream,
+        on_demand,
     )?;
 
     // Route camera requests and worker completions through one channel so a
@@ -854,6 +859,7 @@ fn capture_thread_setup_and_run(
         jpeg_decode_queue,
         &mut scaler_crop,
         &mut params,
+        still_request,
     );
 
     // Stop camera (ActiveCamera::drop also does this, but explicit is cleaner)
@@ -898,7 +904,17 @@ fn configure_streams(
             params.preview_height,
             dual && params.limit_preview,
         );
-        let mut config = super::super::stream_negotiation::prepare(cam, dual, Some(size))?;
+        let finished = if dual && !params.raw_stills {
+            super::super::stream_negotiation::prepare_finished_stills(cam, size)
+                .inspect_err(|reason| debug!(%reason, "Using raw stills"))
+                .ok()
+        } else {
+            None
+        };
+        let mut config = match finished {
+            Some(config) => config,
+            None => super::super::stream_negotiation::prepare(cam, dual, Some(size))?,
+        };
         active_cam
             .configure(&mut config)
             .map_err(|e| format!("Camera configure: {e}"))?;
@@ -973,17 +989,20 @@ fn read_stream_formats(
 
 /// Allocate frame buffers, memory-map them, and create capture requests.
 ///
-/// Returns the allocator (which must outlive the requests) and the request vector.
+/// Returns the allocator (which must outlive the requests), the request vector and,
+/// with `on_demand`, a request for a still alone.
 fn allocate_and_create_requests(
     cam: &libcamera::camera::Camera<'_>,
     active_cam: &mut libcamera::camera::ActiveCamera<'_>,
     stream_vf: &libcamera::stream::Stream,
     stream_raw: &Option<libcamera::stream::Stream>,
     is_multistream: bool,
+    on_demand: bool,
 ) -> Result<
     (
         libcamera::framebuffer_allocator::FrameBufferAllocator,
         Vec<libcamera::request::Request>,
+        Option<libcamera::request::Request>,
     ),
     BackendError,
 > {
@@ -1029,7 +1048,8 @@ fn allocate_and_create_requests(
         req.add_buffer(stream_vf, vf_buf)
             .map_err(|e| BackendError::InitializationFailed(format!("Add vf buffer: {}", e)))?;
 
-        if let Some(ref mut raw_it) = raw_iter
+        if !on_demand
+            && let Some(ref mut raw_it) = raw_iter
             && let Some(raw_buf) = raw_it.next()
             && let Some(sr) = stream_raw
         {
@@ -1041,8 +1061,27 @@ fn allocate_and_create_requests(
         requests.push(req);
     }
 
-    info!(requests = requests.len(), "Created capture requests");
-    Ok((alloc, requests))
+    let still_request = if on_demand
+        && let Some(raw_buf) = raw_iter.as_mut().and_then(|it| it.next())
+        && let Some(sr) = stream_raw
+    {
+        let mut req = active_cam
+            .create_request(Some(buf_count as u64))
+            .ok_or_else(|| {
+                BackendError::InitializationFailed("Failed to create still request".to_string())
+            })?;
+        req.add_buffer(sr, raw_buf)
+            .map_err(|e| BackendError::InitializationFailed(format!("Add still buffer: {}", e)))?;
+        Some(req)
+    } else {
+        None
+    };
+
+    info!(
+        requests = requests.len(),
+        on_demand, "Created capture requests"
+    );
+    Ok((alloc, requests, still_request))
 }
 
 /// Dispatch one completed MJPEG decode to preview and recording consumers.
@@ -1090,6 +1129,7 @@ fn run_capture_loop(
     jpeg_decode_queue: Option<MjpegDecodeQueue>,
     scaler_crop: &mut NativeScalerCrop,
     params: &mut CaptureThreadParams,
+    mut still_request: Option<libcamera::request::Request>,
 ) {
     use libcamera::framebuffer::AsFrameBuffer;
     use libcamera::framebuffer_map::MemoryMappedFrameBuffer;
@@ -1101,7 +1141,24 @@ fn run_capture_loop(
 
     type MmapFB = MemoryMappedFrameBuffer<libcamera::framebuffer_allocator::FrameBuffer>;
 
+    // The shutter press that the queued still belongs to
+    let on_demand = still_request.is_some();
+    let mut still_ticket = None;
+
     while !params.stop_flag.load(Ordering::Acquire) {
+        if let Some(ticket) = params.still_capture.pending()
+            && let Some(req) = still_request.take()
+        {
+            still_ticket = Some(ticket);
+            requeue_request(
+                active_cam,
+                req,
+                &params.stop_flag,
+                &params.zoom,
+                scaler_crop,
+            );
+        }
+
         // Worker completions share this channel with libcamera requests, so
         // completed decodes wake the loop immediately. The timeout exists only
         // to observe the atomic stop flag if camera delivery itself stalls.
@@ -1125,6 +1182,19 @@ fn run_capture_loop(
             }
             CaptureEvent::Request(req) => req,
         };
+
+        if on_demand && req.buffer::<MmapFB>(stream_vf).is_none() {
+            if req.status() == RequestStatus::Complete
+                && let Some(ticket) = still_ticket.take()
+                && let Some(sr) = stream_raw
+            {
+                let metadata = raw_frame_metadata(&extract_metadata(&req), None);
+                capture_still(&req, sr, formats, &metadata, Instant::now(), ticket, params);
+            }
+            req.reuse(ReuseFlag::REUSE_BUFFERS);
+            still_request = Some(req);
+            continue;
+        }
 
         if req.status() != RequestStatus::Complete {
             debug!(status = ?req.status(), "Skipping non-complete request");
@@ -1269,32 +1339,21 @@ fn run_capture_loop(
 
         // Process raw buffer only when still capture is requested (multistream only).
         if is_multistream
+            && !on_demand
             && let Some(ticket) = params.still_capture.pending()
             && let Some(sr) = stream_raw
         {
-            let raw_pf = formats.raw_pixel_format.unwrap_or(PixelFormat::BayerRGGB);
             let raw_metadata =
                 raw_frame_metadata(&metadata, normal_raw_layout(&formats.raw_format_name));
-            if let Some(still_frame) = process_buffer(
+            capture_still(
                 &req,
                 sr,
-                formats.raw_size,
-                formats.raw_stride,
-                raw_pf,
-                captured_at,
+                formats,
                 &raw_metadata,
-            ) {
-                let still_count = params.still_frame_count.fetch_add(1, Ordering::Relaxed);
-                info!(
-                    frame = still_count,
-                    width = still_frame.width,
-                    height = still_frame.height,
-                    format = ?still_frame.format,
-                    "Raw still frame captured"
-                );
-
-                params.still_capture.publish(ticket, still_frame);
-            }
+                captured_at,
+                ticket,
+                params,
+            );
         }
 
         // Update global frame counts for insights (lock-free)
@@ -1322,6 +1381,40 @@ fn run_capture_loop(
     // capture-time recording sender clones.
     drop(jpeg_decode_queue);
     drain_pending_events(event_rx);
+}
+
+/// Hand the second stream's picture to the shutter press that asked for it.
+fn capture_still(
+    req: &libcamera::request::Request,
+    stream: &libcamera::stream::Stream,
+    formats: &StreamFormats,
+    metadata: &FrameMetadata,
+    captured_at: Instant,
+    ticket: StillTicket,
+    params: &CaptureThreadParams,
+) {
+    let Some(frame) = process_buffer(
+        req,
+        stream,
+        formats.raw_size,
+        formats.raw_stride,
+        formats.raw_pixel_format.unwrap_or(PixelFormat::BayerRGGB),
+        captured_at,
+        metadata,
+    ) else {
+        return;
+    };
+
+    let still_count = params.still_frame_count.fetch_add(1, Ordering::Relaxed);
+    info!(
+        frame = still_count,
+        width = frame.width,
+        height = frame.height,
+        format = ?frame.format,
+        "Still frame captured"
+    );
+
+    params.still_capture.publish(ticket, frame);
 }
 
 /// Dispatch a completed viewfinder frame to all consumers:
@@ -2017,6 +2110,7 @@ mod tests {
             preview_width: 2,
             preview_height: 1,
             limit_preview: false,
+            raw_stills: true,
             stop_flag: Arc::new(AtomicBool::new(false)),
             still_capture: Default::default(),
             preview_frame_count: Arc::new(super::AtomicU64::new(0)),

@@ -24,10 +24,14 @@ struct AwbGains {
 @group(0) @binding(3) var<storage, read> awb_gains: AwbGains;
 @group(0) @binding(4) var demosaiced: texture_2d<f32>;
 
+fn load_bayer(position: vec2<u32>) -> f32 {
+    return textureLoad(tex_bayer, position, 0).r;
+}
+
 fn sample_bayer(x: i32, y: i32) -> f32 {
     let cx = reflect_bayer_coordinate(x, params.width);
     let cy = reflect_bayer_coordinate(y, params.height);
-    var code = textureLoad(tex_bayer, vec2(u32(cx), u32(cy)), 0).r;
+    var code = load_bayer(vec2(u32(cx), u32(cy)));
     code *= bitcast<f32>(params._pad0);
     let site = get_pixel_type(u32(cx),u32(cy),params.pattern);
     let blacks = vec4(params.black_level,params.ccm_row0.w,params.ccm_row1.w,params.ccm_row2.w);

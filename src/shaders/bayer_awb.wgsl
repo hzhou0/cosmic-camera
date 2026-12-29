@@ -26,6 +26,10 @@ struct AwbSums {
 @group(0) @binding(1) var<uniform> params: AwbParams;
 @group(0) @binding(2) var<storage, read_write> sums: AwbSums;
 
+fn load_bayer(position: vec2<u32>) -> f32 {
+    return textureLoad(tex_bayer, position, 0).r;
+}
+
 var<workgroup> local_r: array<u32, 256>;
 var<workgroup> local_g: array<u32, 256>;
 var<workgroup> local_b: array<u32, 256>;
@@ -45,10 +49,10 @@ fn main(
 
     if (sx + 1u < params.width && sy + 1u < params.height) {
         // Read 4 pixels of the superpixel, scale by 64 for integer accumulation
-        let p00 = u32(textureLoad(tex_bayer, vec2(sx, sy), 0).r * 64.0);
-        let p10 = u32(textureLoad(tex_bayer, vec2(sx + 1u, sy), 0).r * 64.0);
-        let p01 = u32(textureLoad(tex_bayer, vec2(sx, sy + 1u), 0).r * 64.0);
-        let p11 = u32(textureLoad(tex_bayer, vec2(sx + 1u, sy + 1u), 0).r * 64.0);
+        let p00 = u32(load_bayer(vec2(sx, sy)) * 64.0);
+        let p10 = u32(load_bayer(vec2(sx + 1u, sy)) * 64.0);
+        let p01 = u32(load_bayer(vec2(sx, sy + 1u)) * 64.0);
+        let p11 = u32(load_bayer(vec2(sx + 1u, sy + 1u)) * 64.0);
 
         // Map 2x2 positions to R/G/B based on Bayer pattern
         if (params.pattern == 0u) {

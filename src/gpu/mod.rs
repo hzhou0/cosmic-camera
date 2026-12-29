@@ -241,6 +241,52 @@ pub async fn get_shared_gpu() -> Result<SharedGpuContext, String> {
         .clone()
 }
 
+/// Find the adapter for compute work.
+///
+/// Vulkan is preferred. GPUs without a Vulkan driver use OpenGL ES, which beats
+/// Vulkan in software as long as it has compute shaders.
+async fn request_compute_adapter() -> Result<wgpu::Adapter, String> {
+    let mut software = None;
+    let mut last_error = String::new();
+
+    for backends in [wgpu::Backends::VULKAN, wgpu::Backends::GL] {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+        let adapter = match instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+        {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                debug!(?backends, error = %e, "No compute adapter");
+                last_error = e.to_string();
+                continue;
+            }
+        };
+
+        if !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        {
+            last_error = format!("{} has no compute shaders", adapter.get_info().name);
+            continue;
+        }
+        if adapter.get_info().device_type != wgpu::DeviceType::Cpu {
+            return Ok(adapter);
+        }
+        software.get_or_insert(adapter);
+    }
+
+    software.ok_or_else(|| format!("Failed to find suitable GPU adapter: {last_error}"))
+}
+
 /// Create a wgpu device and queue for compute work.
 ///
 /// This is a private helper used by the shared GPU singleton.
@@ -250,20 +296,7 @@ async fn create_low_priority_compute_device(
 ) -> Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>, GpuDeviceInfo), String> {
     info!(label = label, "Creating GPU device for compute");
 
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
-        ..Default::default()
-    });
-
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        })
-        .await
-        .map_err(|e| format!("Failed to find suitable GPU adapter: {}", e))?;
-
+    let adapter = request_compute_adapter().await?;
     let adapter_info = adapter.get_info();
     let adapter_limits = adapter.limits();
 
