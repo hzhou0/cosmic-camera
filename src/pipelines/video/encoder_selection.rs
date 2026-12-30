@@ -13,6 +13,7 @@ use crate::media::encoders::{
     },
 };
 use gstreamer as gst;
+use gstreamer::prelude::{ElementExt, PadExt};
 
 const OPENH264_MAX_PIXELS: u32 = 9_437_184;
 const V4L2_MACROBLOCK_ALIGNMENT: u32 = 16;
@@ -65,6 +66,33 @@ fn compatible_output_dimensions(width: u32, height: u32, encoder_name: &str) -> 
     (align_up(width), align_up(height))
 }
 
+/// Whether a V4L2 encoder tells the steps between its sizes and has this one.
+///
+/// Ranges without a step say nothing about the alignment that a driver needs.
+fn offers_size(encoder: &gstreamer::Element, width: u32, height: u32) -> bool {
+    // The sizes are only known once the device is open
+    if encoder.set_state(gstreamer::State::Ready).is_err() {
+        return false;
+    }
+    let caps = encoder.static_pad("sink").map(|pad| pad.query_caps(None));
+    let _ = encoder.set_state(gstreamer::State::Null);
+
+    let fits = |structure: &gstreamer::StructureRef, field: &str, size: u32| {
+        structure
+            .get::<gstreamer::IntRange<i32>>(field)
+            .is_ok_and(|range| {
+                let size = size as i32;
+                range.step() > 1
+                    && (range.min()..=range.max()).contains(&size)
+                    && size % range.step() == 0
+            })
+    };
+    caps.is_some_and(|caps| {
+        caps.iter()
+            .any(|s| fits(s, "width", width) && fits(s, "height", height))
+    })
+}
+
 /// Resolve dimensions and raw format constraints shared by recording and timelapse.
 pub fn prepare_video_encoder_input(
     encoder: &gst::Element,
@@ -73,7 +101,12 @@ pub fn prepare_video_encoder_input(
     height: u32,
     framerate: u32,
 ) -> Result<VideoEncoderInput, String> {
-    let (width, height) = compatible_output_dimensions(width, height, encoder_name);
+    let (width, height) = if encoder_name.starts_with("v4l2") && offers_size(encoder, width, height)
+    {
+        (width, height)
+    } else {
+        compatible_output_dimensions(width, height, encoder_name)
+    };
     let format = if encoder_name.starts_with("v4l2") {
         Some(
             negotiate_raw_encoder_input_format(encoder, width, height, framerate).ok_or_else(
@@ -259,5 +292,22 @@ mod tests {
 
         assert_eq!((input.width, input.height), (1440, 1088));
         assert_eq!(input.format.as_deref(), Some("NV12"));
+    }
+
+    #[test]
+    fn v4l2_input_keeps_sizes_that_the_encoder_offers() {
+        gstreamer::init().unwrap();
+        let caps = gstreamer::Caps::from_str(
+            "video/x-raw,format=NV12,width=[ 176, 1920, 2 ],height=[ 144, 1920, 2 ]",
+        )
+        .unwrap();
+        let encoder = gstreamer::ElementFactory::make("capsfilter")
+            .property("caps", caps)
+            .build()
+            .unwrap();
+
+        let input = prepare_video_encoder_input(&encoder, "v4l2h264enc", 1920, 1080, 30).unwrap();
+
+        assert_eq!((input.width, input.height), (1920, 1080));
     }
 }

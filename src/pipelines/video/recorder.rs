@@ -26,6 +26,7 @@ use chrono::{Datelike, Timelike, Utc};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -718,6 +719,148 @@ fn try_shared_rgba_buffer(
         .then(|| gst::Buffer::from_slice(frame.data.clone()))
 }
 
+/// Colors of NV12 frames: full range BT.601, as the preview shows them
+const NV12_COLORIMETRY: &str = "1:4:7:1";
+
+/// Threads that scale a zoomed frame
+const ZOOM_THREADS: u32 = 4;
+
+/// Turns camera frames into the buffers of a recording. The format stays the
+/// same for the whole recording, whatever filter or zoom is chosen meanwhile.
+enum FrameSink {
+    Rgba,
+    /// For encoders that take the camera's own format
+    Nv12(Nv12Sink),
+}
+
+struct Nv12Sink {
+    /// For frames with a filter, which are RGBA
+    converter: gst_video::VideoConverter,
+    rgba: gst_video::VideoInfo,
+    nv12: gst_video::VideoInfo,
+}
+
+impl Nv12Sink {
+    fn new(width: u32, height: u32) -> Result<Self, String> {
+        let info = |format| gst_video::VideoInfo::builder(format, width, height);
+        let rgba = info(gst_video::VideoFormat::Rgba)
+            .build()
+            .map_err(|e| format!("Invalid RGBA frame: {e}"))?;
+        let colorimetry = NV12_COLORIMETRY
+            .parse::<gst_video::VideoColorimetry>()
+            .map_err(|e| format!("Invalid colorimetry: {e}"))?;
+        let nv12 = info(gst_video::VideoFormat::Nv12)
+            .colorimetry(&colorimetry)
+            .build()
+            .map_err(|e| format!("Invalid NV12 frame: {e}"))?;
+        let converter = gst_video::VideoConverter::new(&rgba, &nv12, None)
+            .map_err(|e| format!("Failed to create NV12 converter: {e}"))?;
+
+        Ok(Self {
+            converter,
+            rgba,
+            nv12,
+        })
+    }
+
+    fn convert(&self, rgba: gst::Buffer) -> Result<gst::Buffer, String> {
+        self.run(&self.converter, rgba, &self.rgba)
+    }
+
+    /// Enlarge the center of an NV12 frame to the full size
+    fn zoom(&self, nv12: gst::Buffer, zoom: f32) -> Result<gst::Buffer, String> {
+        // Chroma has half the size, so the crop has to be even
+        let crop = |size: u32| (((size as f32 / zoom) as i32) & !1).max(2);
+        let start = |size: u32, crop: i32| ((size as i32 - crop) / 2) & !1;
+        let (width, height) = (crop(self.nv12.width()), crop(self.nv12.height()));
+
+        let mut config = gst_video::VideoConverterConfig::new();
+        config.set_src_x(start(self.nv12.width(), width));
+        config.set_src_y(start(self.nv12.height(), height));
+        config.set_src_width(Some(width));
+        config.set_src_height(Some(height));
+        config.set_resampler_method(gst_video::VideoResamplerMethod::Linear);
+        config.set_threads(ZOOM_THREADS);
+        let converter = gst_video::VideoConverter::new(&self.nv12, &self.nv12, Some(config))
+            .map_err(|e| format!("Failed to create zoom converter: {e}"))?;
+
+        self.run(&converter, nv12, &self.nv12)
+    }
+
+    fn run(
+        &self,
+        converter: &gst_video::VideoConverter,
+        input: gst::Buffer,
+        info: &gst_video::VideoInfo,
+    ) -> Result<gst::Buffer, String> {
+        let input = gst_video::VideoFrame::from_buffer_readable(input, info)
+            .map_err(|_| "Failed to map input frame")?;
+        let buffer = gst::Buffer::with_size(self.nv12.size()).map_err(|e| e.to_string())?;
+        let mut output = gst_video::VideoFrame::from_buffer_writable(buffer, &self.nv12)
+            .map_err(|_| "Failed to map NV12 frame")?;
+        converter.frame(&input, &mut output);
+
+        Ok(output.into_buffer())
+    }
+}
+
+impl FrameSink {
+    async fn buffer(
+        &self,
+        frame: &CameraFrame,
+        filter_type: crate::app::FilterType,
+        zoom: f32,
+    ) -> Result<gst::Buffer, String> {
+        let Self::Nv12(sink) = self else {
+            return recording_frame_buffer(frame, filter_type, zoom).await;
+        };
+        if filter_type == crate::app::FilterType::Standard
+            && let Some(buffer) = nv12_buffer(frame, &sink.nv12)
+        {
+            return if zoom > 1.0 {
+                sink.zoom(buffer, zoom)
+            } else {
+                Ok(buffer)
+            };
+        }
+        sink.convert(recording_frame_buffer(frame, filter_type, zoom).await?)
+    }
+}
+
+/// Wrap an NV12 frame, or copy it if its lines are padded in another way.
+fn nv12_buffer(frame: &CameraFrame, info: &gst_video::VideoInfo) -> Option<gst::Buffer> {
+    if frame.format != PixelFormat::NV12 {
+        return None;
+    }
+    let planes = frame.yuv_planes?;
+    let (stride, offset) = (info.stride(), info.offset());
+
+    if frame.stride as i32 == stride[0]
+        && planes.uv_stride as i32 == stride[1]
+        && planes.y_offset == offset[0]
+        && planes.uv_offset == offset[1]
+        && frame.data.len() == info.size()
+    {
+        return Some(gst::Buffer::from_slice(frame.data.clone()));
+    }
+
+    let mut data = vec![0u8; info.size()];
+    let width = frame.width as usize;
+    let lines = [
+        (planes.y_offset, frame.stride, frame.height),
+        (planes.uv_offset, planes.uv_stride, frame.height / 2),
+    ];
+    for (plane, (start, from_stride, height)) in lines.into_iter().enumerate() {
+        for line in 0..height as usize {
+            let from = start + line * from_stride as usize;
+            let to = offset[plane] + line * stride[plane] as usize;
+            data.get_mut(to..to + width)?
+                .copy_from_slice(frame.data.get(from..from + width)?);
+        }
+    }
+    Some(gst::Buffer::from_mut_slice(data))
+}
+
 /// Apply residual zoom per buffer, never by mutating a downstream element:
 /// queued frames must retain their own geometry and appsrc caps stay fixed.
 async fn recording_frame_buffer(
@@ -947,14 +1090,27 @@ impl VideoRecorder {
         // rotates or mirrors full video frames in software.
         let needs_scaling = final_width != base_width || final_height != base_height;
 
-        // Always use RGBA input: the filtered pusher converts each frame to RGBA
-        // (via GPU compute shader), applies the current filter, and pushes RGBA.
-        // This lets the user toggle filters mid-recording.
-        let initial_gst_format = "RGBA";
+        // An encoder that takes the camera's NV12 gets it as it is. Otherwise the
+        // pusher converts each frame to RGBA (via GPU compute shader). Filters are
+        // applied to RGBA in both cases, and can be toggled mid-recording.
+        let direct = !needs_scaling
+            && pixel_format == PixelFormat::NV12
+            && setup.encoder_input.format.as_deref() == Some("NV12");
+        let (sink, initial_gst_format, input_name) = if direct {
+            (
+                FrameSink::Nv12(Nv12Sink::new(width, height)?),
+                format!("NV12,colorimetry={NV12_COLORIMETRY}"),
+                "Camera NV12",
+            )
+        } else {
+            (FrameSink::Rgba, "RGBA".to_string(), "Filtered RGBA")
+        };
 
         let processing_chain =
             decoded_video_processing_chain_for_encoder(&setup.encoder_input, needs_scaling);
 
+        // The muxer waits for the first sound, which can take a while. Encoded
+        // frames can pile up until then.
         let pipeline_desc = format!(
             "appsrc name=camera-appsrc \
                caps=video/x-raw,format={fmt},width={w},height={h},framerate={fps}/1 \
@@ -964,6 +1120,7 @@ impl VideoRecorder {
              {processing} \
              ! {encoder} name=recording-encoder \
              {parser} \
+             ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=5000000000 \
              ! {muxer} name=recording-muxer \
              ! filesink location={loc}",
             fmt = initial_gst_format,
@@ -994,10 +1151,12 @@ impl VideoRecorder {
 
         info!(
             initial_filter = initial_filter_code,
-            "Pusher will apply live GPU filter (RGBA output)"
+            input = input_name,
+            "Pusher will apply live GPU filter"
         );
         let pusher_handle = Self::spawn_filtered_pusher(
             appsrc,
+            sink,
             frame_rx,
             framerate,
             live_filter_code,
@@ -1007,12 +1166,12 @@ impl VideoRecorder {
 
         // Publish diagnostics for the insights drawer
         let mode = if needs_scaling {
-            "Filtered RGBA (videoconvert + scale)"
+            format!("{input_name} (videoconvert + scale)")
         } else {
-            "Filtered RGBA (videoconvert)"
+            format!("{input_name} (videoconvert)")
         };
         publish_recording_diagnostics(RecordingDiagnostics {
-            mode: mode.to_string(),
+            mode,
             pipeline_string: pipeline_desc.clone(),
             encoder: setup.encoder_name.clone(),
             resolution: format!("{}x{}", final_width, final_height),
@@ -1044,6 +1203,7 @@ impl VideoRecorder {
     /// running the filter shader.
     fn spawn_filtered_pusher(
         appsrc: gst_app::AppSrc,
+        sink: FrameSink,
         frame_rx: tokio::sync::mpsc::Receiver<RecordingFrame>,
         framerate: u32,
         live_filter_code: Arc<std::sync::atomic::AtomicU32>,
@@ -1064,7 +1224,7 @@ impl VideoRecorder {
                     biased;
                     _ = cancelled => {}
                     _ = Self::run_filtered_pusher(
-                        &resources.appsrc, frame_rx, framerate, live_filter_code, live_zoom, monitor,
+                        &resources.appsrc, sink, frame_rx, framerate, live_filter_code, live_zoom, monitor,
                     ) => {}
                 }
             });
@@ -1078,6 +1238,7 @@ impl VideoRecorder {
 
     async fn run_filtered_pusher(
         appsrc: &gst_app::AppSrc,
+        sink: FrameSink,
         mut frame_rx: tokio::sync::mpsc::Receiver<RecordingFrame>,
         framerate: u32,
         live_filter_code: Arc<std::sync::atomic::AtomicU32>,
@@ -1129,7 +1290,7 @@ impl VideoRecorder {
 
             let t0 = std::time::Instant::now();
             let zoom = residual_zoom(live_zoom.zoom(), &frame);
-            let mut buffer = match recording_frame_buffer(&frame, filter_type, zoom).await {
+            let mut buffer = match sink.buffer(&frame, filter_type, zoom).await {
                 Ok(buffer) => buffer,
                 Err(e) => {
                     warn!(error = %e, "Failed to process recording frame, skipping");
@@ -1596,6 +1757,7 @@ mod tests {
         pipeline.set_state(gst::State::Playing).unwrap();
         let pusher = VideoRecorder::spawn_filtered_pusher(
             appsrc,
+            FrameSink::Rgba,
             rx,
             30,
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -2039,6 +2201,7 @@ mod tests {
             let _entered = runtime.enter();
             VideoRecorder::spawn_filtered_pusher(
                 appsrc,
+                FrameSink::Rgba,
                 rx,
                 30,
                 Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -2118,6 +2281,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let pusher = VideoRecorder::spawn_filtered_pusher(
             gst_app::AppSrc::builder().build(),
+            FrameSink::Rgba,
             rx,
             30,
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -2163,6 +2327,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let pusher = VideoRecorder::spawn_filtered_pusher(
             appsrc,
+            FrameSink::Rgba,
             rx,
             30,
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -2264,6 +2429,7 @@ mod tests {
         monitor.enable_activity_watchdog();
         let handle = VideoRecorder::spawn_filtered_pusher(
             appsrc.clone(),
+            FrameSink::Rgba,
             rx,
             30,
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -2415,6 +2581,7 @@ mod tests {
         monitor.set_phase(RecordingPhase::Recording);
         let handle = VideoRecorder::spawn_filtered_pusher(
             appsrc,
+            FrameSink::Rgba,
             rx,
             30,
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -2846,6 +3013,89 @@ mod tests {
 
         assert_eq!(mapped.as_slice(), frame.data.as_ref());
         assert_eq!(mapped.as_slice().as_ptr(), source_ptr);
+    }
+
+    fn test_nv12_frame(width: u32, height: u32, stride: u32) -> CameraFrame {
+        let y_size = (stride * height) as usize;
+        CameraFrame {
+            format: PixelFormat::NV12,
+            data: crate::backends::camera::types::FrameData::from_owned_vec(
+                (0..y_size * 3 / 2).map(|value| value as u8).collect(),
+            ),
+            yuv_planes: Some(crate::backends::camera::types::YuvPlanes {
+                color: crate::backends::camera::types::YuvColor::Legacy,
+                y_offset: 0,
+                y_size,
+                uv_offset: y_size,
+                uv_size: y_size / 2,
+                uv_stride: stride,
+                v_offset: 0,
+                v_size: 0,
+                v_stride: 0,
+                uv_width: width / 2,
+                uv_height: height / 2,
+            }),
+            ..test_rgba_frame(width, height, stride)
+        }
+    }
+
+    #[test]
+    fn nv12_frames_are_wrapped_or_repacked() {
+        gst::init().unwrap();
+        let sink = Nv12Sink::new(8, 4).unwrap();
+
+        let frame = test_nv12_frame(8, 4, 8);
+        let buffer = nv12_buffer(&frame, &sink.nv12).unwrap();
+        let mapped = buffer.map_readable().unwrap();
+        assert_eq!(mapped.as_slice().as_ptr(), frame.data.as_ref().as_ptr());
+
+        let frame = test_nv12_frame(8, 4, 12);
+        let buffer = nv12_buffer(&frame, &sink.nv12).unwrap();
+        let mapped = buffer.map_readable().unwrap();
+        let expected: Vec<u8> = (0..6).flat_map(|line| line * 12..line * 12 + 8).collect();
+        assert_eq!(mapped.as_slice(), expected);
+
+        assert!(nv12_buffer(&test_rgba_frame(8, 4, 32), &sink.nv12).is_none());
+    }
+
+    #[test]
+    fn zoomed_nv12_frames_show_the_center() {
+        gst::init().unwrap();
+        let sink = Nv12Sink::new(16, 16).unwrap();
+        // Bright only in the middle 8 x 8 pixels, with their own chroma
+        let mut data = vec![0u8; 16 * 16 * 3 / 2];
+        data[256..].fill(128);
+        for line in 4..12 {
+            data[line * 16 + 4..line * 16 + 12].fill(200);
+        }
+        for line in 2..6 {
+            data[256 + line * 16 + 4..256 + line * 16 + 12].fill(90);
+        }
+
+        let buffer = sink.zoom(gst::Buffer::from_slice(data), 2.0).unwrap();
+        let mapped = buffer.map_readable().unwrap();
+        assert!(mapped[..256].iter().all(|value| *value == 200));
+        assert!(mapped[256..].iter().all(|value| *value == 90));
+    }
+
+    #[test]
+    fn filtered_frames_keep_the_colors_of_the_camera() {
+        gst::init().unwrap();
+        let sink = Nv12Sink::new(16, 16).unwrap();
+        // Full range BT.601
+        for (rgb, yuv) in [
+            ([0, 0, 0], [0, 128, 128]),
+            ([255, 255, 255], [255, 128, 128]),
+            ([200, 100, 50], [124, 86, 182]),
+        ] {
+            let pixels: Vec<u8> = [rgb[0], rgb[1], rgb[2], 255].repeat(16 * 16);
+            let buffer = sink.convert(gst::Buffer::from_slice(pixels)).unwrap();
+            let mapped = buffer.map_readable().unwrap();
+            let got = [mapped[0], mapped[256], mapped[257]];
+            for (got, want) in got.into_iter().zip(yuv) {
+                assert!((i32::from(got) - want).abs() <= 2, "{rgb:?}: {got} {want}");
+            }
+        }
     }
 
     #[test]

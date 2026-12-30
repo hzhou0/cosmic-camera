@@ -370,7 +370,7 @@ const ENCODER_SPECS: &[EncoderSpec] = &[
         display_name: "V4L2 H.264 (HW)",
         codec: VideoCodec::H264,
         hardware: true,
-        ui_priority: 45,
+        ui_priority: 29,
         auto_rank: Some(7),
     },
     EncoderSpec {
@@ -607,8 +607,12 @@ pub fn configure_video_encoder(
 
         // V4L2 hardware encoders
         "v4l2h264enc" | "v4l2h265enc" | "v4l2vp8enc" => {
-            // V4L2 encoders typically have limited configuration
-            debug!("Using V4L2 encoder with default configuration");
+            // Drivers ignore controls they don't have
+            let controls = gst::Structure::builder("controls")
+                .field("video_bitrate", (bitrate * 1000) as i32)
+                .build();
+            encoder.set_property("extra-controls", controls);
+            debug!("Configured V4L2 encoder: bitrate={} kbps", bitrate);
         }
 
         // OpenH264 (software H.264 encoder)
@@ -808,6 +812,7 @@ mod tests {
                 "qsvh265enc",
                 "amfh265enc",
                 "v4l2h265enc",
+                "v4l2h264enc",
                 "x264enc",
                 "x265enc",
                 "openh264enc",
@@ -815,7 +820,6 @@ mod tests {
                 "nvh264enc",
                 "qsvh264enc",
                 "amfh264enc",
-                "v4l2h264enc",
                 "v4l2vp8enc",
             ]
         );
